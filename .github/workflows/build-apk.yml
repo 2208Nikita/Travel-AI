@@ -1,0 +1,78 @@
+name: Build TRAVEL AI APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "TRAVEL_AI_GITHUB_READY.zip"
+      - ".github/workflows/build-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract uploaded ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="TRAVEL_AI_GITHUB_READY.zip"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::Не найден $ZIP_FILE в корне репозитория. Загрузи ZIP в корень GitHub-репозитория."
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/travel-zip"
+          unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/travel-zip"
+
+          PROJECT_DIR="$(find "$RUNNER_TEMP/travel-zip" -name settings.gradle.kts -print -quit | xargs -r dirname)"
+          if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "::error::В ZIP не найден корректный Android-проект."
+            exit 1
+          fi
+
+          # Копируем содержимое найденной папки проекта в корень репозитория.
+          # Сам ZIP и каталог .git сохраняются.
+          rsync -a --delete             --exclude='.git/'             --exclude='TRAVEL_AI_GITHUB_READY.zip'             "$PROJECT_DIR/" "$GITHUB_WORKSPACE/"
+
+          echo "Проект распакован в корень репозитория."
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build APK
+        run: gradle --no-daemon clean testDebugUnitTest :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: travel-ai-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
