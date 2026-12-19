@@ -33,7 +33,7 @@ jobs:
             mapfile -t archives < <(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' -not -path '*/.git/*' | sort -V)
           fi
           if [[ ${#archives[@]} -eq 0 ]]; then
-            echo 'ZIP проекта не найден. Загрузи TRAVEL_AI_GITHUB_READY_1.18.0.zip в корень репозитория.'
+            echo 'ZIP проекта не найден. Загрузи актуальный TRAVEL_AI_GITHUB_READY ZIP в корень репозитория.'
             exit 1
           fi
           zip_file="${archives[${#archives[@]}-1]}"
@@ -67,9 +67,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+        with:
+          accept-android-sdk-licenses: true
+          packages: |
+            platform-tools
+            platforms;android-35
+            build-tools;35.0.0
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
