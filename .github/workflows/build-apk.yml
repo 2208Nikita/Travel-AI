@@ -1,21 +1,25 @@
-
-name: Build EasyTravel APK
+name: Build EasyTravel 1.50.0
 
 on:
   workflow_dispatch:
   push:
+    branches: [main, master]
     paths:
-      - "EasyTravel_GITHUB_READY_1.41.0.zip"
-      - ".github/workflows/build-apk.yml"
+      - 'EasyTravel_GITHUB_READY_1.50.0.zip'
+      - '.github/workflows/build-apk.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: easytravel-1.50.0-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Validate, test and build APK/AAB
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 50
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,76 +28,170 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
-      - name: Verify Java
-        run: java -version
-
-      - name: Set up Node.js
+      - name: Set up Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: '22'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
           accept-android-sdk-licenses: true
 
-      - name: Install Android SDK components
+      - name: Install Android 16 SDK packages
         shell: bash
         run: |
           set -euo pipefail
-
-          sdkmanager --licenses
-
+          python3 - <<'PY'
+          import subprocess
+          result = subprocess.run(
+              ['sdkmanager', '--licenses'],
+              input='y\n' * 100,
+              text=True,
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.STDOUT,
+          )
+          if result.returncode != 0:
+              raise SystemExit('Android SDK license acceptance failed.')
+          PY
           sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-          echo "SDK installation verified"
+            'platform-tools' \
+            'platforms;android-36' \
+            'build-tools;35.0.0'
           sdkmanager --list_installed
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.9"
+          gradle-version: '8.11.1'
 
-      - name: Extract project archive
+      - name: Unpack EasyTravel source archive
+        id: source
         shell: bash
         run: |
           set -euo pipefail
-
-          unzip -q EasyTravel_GITHUB_READY_1.41.0.zip \
-            -d "$RUNNER_TEMP/easytravel"
-
-          PROJECT_DIR="$RUNNER_TEMP/easytravel/EasyTravel_Android_v1.41.0"
-
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-
+          ARCHIVE="$GITHUB_WORKSPACE/EasyTravel_GITHUB_READY_1.50.0.zip"
+          if [[ ! -s "$ARCHIVE" ]]; then
+            echo 'Missing EasyTravel_GITHUB_READY_1.50.0.zip in the repository root.' >&2
+            exit 1
+          fi
+          unzip -tq "$ARCHIVE"
+          DEST="$RUNNER_TEMP/easytravel-1.50.0"
+          mkdir -p "$DEST"
+          unzip -q "$ARCHIVE" -d "$DEST"
+          mapfile -t ROOTS < <(find "$DEST" -type f -name settings.gradle.kts -not -path '*/.gradle/*' -printf '%h\n')
+          if [[ "${#ROOTS[@]}" -ne 1 ]]; then
+            echo "Expected exactly one Android project; found ${#ROOTS[@]}." >&2
+            exit 1
+          fi
+          PROJECT_DIR="${ROOTS[0]}"
+          for required in \
+            app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/assets/index.html \
+            scripts/validate-project.js \
+            scripts/test-easytravel-v1.50.js \
+            database/easytravel-sync.sql \
+            PRIVACY_POLICY_DRAFT.md \
+            RELEASE_CHECKLIST.md; do
+            [[ -f "$PROJECT_DIR/$required" ]] || { echo "Missing $required" >&2; exit 1; }
+          done
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Using project: $PROJECT_DIR"
 
-      - name: Validate project
+      - name: Validate source and run all JavaScript tests
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
-
           node scripts/validate-project.js
-
-          for test in scripts/test-*.js; do
-            node "$test"
+          shopt -s nullglob
+          tests=(scripts/test-*.js)
+          if [[ "${#tests[@]}" -eq 0 ]]; then
+            echo 'No JavaScript regression tests found.' >&2
+            exit 1
+          fi
+          for test_file in "${tests[@]}"; do
+            echo "Running $test_file"
+            node "$test_file"
           done
 
-      - name: Build APK
+      - name: Validate Android XML and release metadata
         working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          root = pathlib.Path('app/src/main')
+          xml_files = list(root.rglob('*.xml'))
+          if not xml_files:
+              raise SystemExit('No Android XML resources found.')
+          for path in xml_files:
+              ET.parse(path)
+          gradle = pathlib.Path('app/build.gradle.kts').read_text(encoding='utf-8')
+          root_gradle = pathlib.Path('build.gradle.kts').read_text(encoding='utf-8')
+          manifest = pathlib.Path('app/src/main/AndroidManifest.xml').read_text(encoding='utf-8')
+          assert 'versionCode = 150' in gradle
+          assert 'versionName = "1.50.0"' in gradle
+          assert 'compileSdk = 36' in gradle and 'targetSdk = 36' in gradle
+          assert '8.10.1' in root_gradle
+          assert 'android:label="EasyTravel"' in manifest
+          assert 'ACCESS_BACKGROUND_LOCATION' not in manifest
+          print(f'Validated {len(xml_files)} XML files, EasyTravel 1.50.0, API 36 and AGP 8.10.1.')
+          PY
 
-      - name: Upload APK
+      - name: Configure optional release signing
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          present=0
+          for value in "$ANDROID_KEYSTORE_BASE64" "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_ALIAS" "$ANDROID_KEY_PASSWORD"; do
+            [[ -n "$value" ]] && present=$((present + 1))
+          done
+          if [[ "$present" -eq 0 ]]; then
+            echo 'No release signing secrets configured. The AAB will be unsigned; the debug APK remains installable for testing.'
+          elif [[ "$present" -ne 4 ]]; then
+            echo 'Release signing secrets are incomplete. Configure all four ANDROID_KEYSTORE_* / ANDROID_KEY_* secrets or none.' >&2
+            exit 1
+          else
+            KEYSTORE_PATH="$RUNNER_TEMP/easytravel-upload-key.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            test -s "$KEYSTORE_PATH"
+            {
+              echo "EASYTRAVEL_KEYSTORE_PATH=$KEYSTORE_PATH"
+              echo "EASYTRAVEL_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD"
+              echo "EASYTRAVEL_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+              echo "EASYTRAVEL_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+            } >> "$GITHUB_ENV"
+            echo 'Release signing key loaded from GitHub Actions Secrets.'
+          fi
+
+      - name: Build debug APK and release AAB
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace clean testDebugUnitTest :app:assembleDebug :app:bundleRelease
+          test -s app/build/outputs/apk/debug/app-debug.apk
+          test -s app/build/outputs/bundle/release/app-release.aab
+
+      - name: Upload APK and AAB artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: easytravel-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          name: easytravel-1.50.0-apk-aab
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+            ${{ env.PROJECT_DIR }}/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 14
